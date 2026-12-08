@@ -1,0 +1,127 @@
+
+name: POOL REFLECT - Cue Calibration Hotfix APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Extract Source and Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.7'
+
+      - name: Extract source ZIP and find project
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEST="$RUNNER_TEMP/pool-reflect-source"
+          mkdir -p "$DEST"
+          SOURCE_ZIP=""
+
+          while IFS= read -r -d '' FILE; do
+            if unzip -Z1 "$FILE" 2>/dev/null | grep -Eq '(^|/)settings\.gradle(\.kts)?$'; then
+              SOURCE_ZIP="$FILE"
+              break
+            fi
+          done < <(find "$GITHUB_WORKSPACE" -type f -iname '*.zip' -not -path '*/.git/*' -print0)
+
+          if [ -z "$SOURCE_ZIP" ]; then
+            echo "::error::Source ZIP containing Gradle settings not found"
+            exit 1
+          fi
+
+          unzip -q "$SOURCE_ZIP" -d "$DEST"
+          PROJECT=""
+
+          while IFS= read -r -d '' SETTINGS; do
+            DIR="$(dirname "$SETTINGS")"
+            if [ -f "$DIR/app/build.gradle.kts" ] || [ -f "$DIR/app/build.gradle" ]; then
+              PROJECT="$DIR"
+              break
+            fi
+          done < <(find "$DEST" -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print0)
+
+          if [ -z "$PROJECT" ]; then
+            echo "::error::Android app module not found in ZIP"
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+
+      - name: Build Debug APK
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew --no-daemon clean :app:assembleDebug
+          else
+            gradle --no-daemon clean :app:assembleDebug
+          fi
+
+      - name: Verify APK
+        run: |
+          set -euo pipefail
+          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          ls -lh "$APK"
+          sha256sum "$APK"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: POOL-REFLECT-v5.2.8-cue-hotfix-debug-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: POOL-REFLECT-build-diagnostics
+          path: |
+            ${{ env.PROJECT_DIR }}/app/build/reports/
+            ${{ env.PROJECT_DIR }}/app/build/outputs/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+          
